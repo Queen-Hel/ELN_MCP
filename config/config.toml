@@ -1,0 +1,40 @@
+# ========================================================
+# Codex MCP Client Configuration for VS Code
+# ========================================================
+#
+# Copy this file to:
+#   ${workspaceFolder}/.codex/config.toml
+# or:
+#   ~/.codex/config.toml
+#
+# Before starting VS Code, each user must set:
+#   ELN_MCP_SERVER_URL    -> the hosted ELN MCP server URL
+#   ELN_MCP_BEARER_TOKEN  -> their own personal eLabFTW API token
+#
+
+[mcpServers]
+
+[mcpServers.eln]
+name = "eln"
+type = "http"
+url = "${ELN_MCP_SERVER_URL}"
+
+[mcpServers.eln.auth]
+type = "bearer"
+token = "${ELN_MCP_BEARER_TOKEN}"
+
+[mcpServers.eln.network]
+timeout = 30
+max_retries = 3
+retry_delay = 1
+
+# ========================================================
+# Usage in Codex Chat
+# ========================================================
+#
+# Once configured, you can ask Codex:
+#
+#   "Search the ELN for entries about protein assay"
+#   "Find all experiments from 2024"
+#   "Get the details for entry ID experiment:1494"
+#
