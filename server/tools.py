@@ -7,6 +7,7 @@ def create_search_entries_tool() -> Dict[str, Any]:
     """Create the search_entries MCP tool definition."""
     return {
         "name": "search_entries",
+        "title": "Search Entries",
         "description": "Search eLabFTW experiments and items in the Electronic Laboratory Notebook",
         "inputSchema": {
             "type": "object",
@@ -26,6 +27,10 @@ def create_search_entries_tool() -> Dict[str, Any]:
             },
             "required": ["query"],
         },
+        "annotations": {
+            "readOnlyHint": True,
+            "idempotentHint": True,
+        },
     }
 
 
@@ -33,6 +38,7 @@ def create_get_entry_tool() -> Dict[str, Any]:
     """Create the get_entry MCP tool definition."""
     return {
         "name": "get_entry",
+        "title": "Get Entry",
         "description": "Retrieve a specific experiment or item from the Electronic Laboratory Notebook",
         "inputSchema": {
             "type": "object",
@@ -44,6 +50,10 @@ def create_get_entry_tool() -> Dict[str, Any]:
                 },
             },
             "required": ["entry_id"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "idempotentHint": True,
         },
     }
 

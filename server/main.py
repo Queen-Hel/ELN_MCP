@@ -1,8 +1,9 @@
 """
-Main MCP Server for ELN Integration.
+Main MCP server for ELN integration.
 
-This is a FastAPI-based MCP server that provides read-only access to an
-eLabFTW-backed Electronic Laboratory Notebook over secure HTTP.
+This service exposes both authenticated helper endpoints and a proper
+streamable HTTP MCP transport at POST /mcp so Codex can discover tools and
+invoke them through the standard MCP initialize/tools flow.
 """
 
 if __package__ in (None, ""):
@@ -11,15 +12,19 @@ if __package__ in (None, ""):
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import json
 import logging
 import os
+import threading
+import uuid
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Generator, Optional
+from typing import Any, Dict, Generator, Optional
 
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 
 from server.auth import AuthContext, BearerTokenAuth, SHARED_TOKEN_MODE
@@ -31,10 +36,58 @@ from server.tools import get_tools
 ENV_FILE = Path(__file__).resolve().parent.parent / "setup" / ".env"
 load_dotenv(ENV_FILE, override=False)
 
+MCP_PROTOCOL_VERSION = "2025-03-26"
+SERVER_VERSION = "1.2.0"
+
 logger = get_logger()
 eln_client_config: Optional[ELNClientConfig] = None
 auth_handler: Optional[BearerTokenAuth] = None
 public_base_url: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class SessionState:
+    """Track MCP session ownership and initialization state."""
+
+    subject: str
+    initialized: bool = False
+
+
+class SessionStore:
+    """In-memory session tracking for streamable HTTP MCP clients."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sessions: Dict[str, SessionState] = {}
+
+    def create(self, subject: str) -> str:
+        session_id = str(uuid.uuid4())
+        with self._lock:
+            self._sessions[session_id] = SessionState(subject=subject, initialized=False)
+        return session_id
+
+    def get(self, session_id: Optional[str]) -> Optional[SessionState]:
+        if not session_id:
+            return None
+        with self._lock:
+            return self._sessions.get(session_id)
+
+    def mark_initialized(self, session_id: str) -> None:
+        with self._lock:
+            existing = self._sessions.get(session_id)
+            if not existing:
+                raise KeyError(session_id)
+            self._sessions[session_id] = SessionState(
+                subject=existing.subject,
+                initialized=True,
+            )
+
+    def delete(self, session_id: str) -> None:
+        with self._lock:
+            self._sessions.pop(session_id, None)
+
+
+sessions = SessionStore()
 
 
 def _parse_log_level(value: Optional[str]) -> int:
@@ -51,6 +104,93 @@ def _normalize_base_url(value: Optional[str]) -> Optional[str]:
     if not value:
         return None
     return value.rstrip("/")
+
+
+def _server_info() -> Dict[str, Any]:
+    """Return the stable MCP server identity payload."""
+    return {
+        "name": "eln-mcp-server",
+        "version": SERVER_VERSION,
+    }
+
+
+def _send_sse_message(
+    request_id: Any,
+    *,
+    result: Optional[Dict[str, Any]] = None,
+    error: Optional[Dict[str, Any]] = None,
+    session_id: Optional[str] = None,
+) -> Response:
+    """Build an SSE response carrying one JSON-RPC MCP message."""
+    payload: Dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": request_id,
+    }
+    if error is not None:
+        payload["error"] = error
+    else:
+        payload["result"] = result or {}
+
+    body = f"event: message\ndata: {json.dumps(payload, ensure_ascii=True)}\n\n"
+    headers = {
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+    }
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
+
+    return Response(
+        content=body,
+        media_type="text/event-stream",
+        headers=headers,
+        status_code=status.HTTP_200_OK,
+    )
+
+
+def _get_session_for_request(request: Request, auth_context: AuthContext) -> str:
+    """Validate the MCP session header for non-initialize MCP calls."""
+    session_id = request.headers.get("Mcp-Session-Id")
+    session = sessions.get(session_id)
+    if not session:
+        raise HTTPException(status_code=400, detail="Missing or invalid Mcp-Session-Id")
+    if session.subject != auth_context.subject:
+        raise HTTPException(status_code=400, detail="Mcp-Session-Id does not match caller")
+    return session_id
+
+
+def _run_tool(
+    tool_name: str,
+    arguments: Dict[str, Any],
+    auth_context: AuthContext,
+) -> Dict[str, Any]:
+    """Execute a single MCP tool call and return MCP-compatible content."""
+    if not eln_client_config:
+        raise HTTPException(status_code=500, detail="Server not ready")
+
+    request_token = auth_context.upstream_api_token or eln_client_config.default_api_token
+    if not request_token:
+        raise HTTPException(status_code=500, detail="ELN client not initialized")
+
+    client = create_eln_client(api_token=request_token, config=eln_client_config)
+    try:
+        if tool_name == "search_entries":
+            query = arguments.get("query")
+            limit = arguments.get("limit", 50)
+            structured = client.search_entries(query=query, limit=limit)
+            text = f"Found {structured['returned']} ELN entries."
+        elif tool_name == "get_entry":
+            entry_id = arguments.get("entry_id")
+            structured = client.get_entry(entry_id=entry_id)
+            text = f"Retrieved ELN entry {entry_id}."
+        else:
+            raise ValueError(f"Unknown tool: {tool_name}")
+
+        return {
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": structured,
+        }
+    finally:
+        client.close()
 
 
 @asynccontextmanager
@@ -93,7 +233,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="ELN MCP Server",
     description="Secure read-only access to Electronic Laboratory Notebook",
-    version="1.1.0",
+    version=SERVER_VERSION,
     lifespan=lifespan,
 )
 
@@ -159,7 +299,7 @@ async def health_check():
     return {
         "status": "ok",
         "service": "eln-mcp-server",
-        "version": "1.1.0",
+        "version": SERVER_VERSION,
         "public_base_url": public_base_url,
     }
 
@@ -194,13 +334,9 @@ async def search_entries(
     eln_client: ELNAPIClient = Depends(get_eln_client),
 ):
     """
-    Search for entries in the ELN.
+    Legacy helper endpoint for searching the ELN.
 
-    Request body:
-    {
-        "query": "search term",
-        "limit": 50
-    }
+    The canonical MCP path is POST /mcp with method=tools/call.
     """
     try:
         body = await request.json()
@@ -250,12 +386,9 @@ async def get_entry(
     eln_client: ELNAPIClient = Depends(get_eln_client),
 ):
     """
-    Retrieve a specific entry from the ELN.
+    Legacy helper endpoint for retrieving an ELN entry.
 
-    Request body:
-    {
-        "entry_id": "entry-123"
-    }
+    The canonical MCP path is POST /mcp with method=tools/call.
     """
     try:
         body = await request.json()
@@ -306,19 +439,8 @@ async def list_tools(auth_context: AuthContext = Depends(get_auth_context)):
 
     Returns tool definitions that the MCP client can use.
     """
-    tools = get_tools()
-
-    formatted_tools = [
-        {
-            "name": tool["name"],
-            "description": tool["description"],
-            "inputSchema": tool["inputSchema"],
-        }
-        for tool in tools
-    ]
-
     return {
-        "tools": formatted_tools,
+        "tools": get_tools(),
         "auth_mode": auth_context.mode,
     }
 
@@ -327,9 +449,9 @@ async def list_tools(auth_context: AuthContext = Depends(get_auth_context)):
 async def server_info(auth_context: AuthContext = Depends(get_auth_context)):
     """Get MCP server information."""
     return {
-        "name": "eln-mcp-server",
-        "version": "1.1.0",
+        **_server_info(),
         "description": "Secure read-only access to eLabFTW experiments and items",
+        "transport": "streamable-http-sse",
         "capabilities": {
             "tools": ["search_entries", "get_entry"],
             "authentication": "bearer",
@@ -352,6 +474,103 @@ async def server_info(auth_context: AuthContext = Depends(get_auth_context)):
             "tls_mode": eln_client_config.tls_mode if eln_client_config else None,
         },
     }
+
+
+@app.get("/mcp", tags=["MCP"])
+async def mcp_transport_info(auth_context: AuthContext = Depends(get_auth_context)):
+    """Human-readable MCP transport hint for browsers and probes."""
+    return {
+        **_server_info(),
+        "transport": "streamable-http-sse",
+        "usage": "Send JSON-RPC requests to POST /mcp with Authorization: Bearer <token>.",
+    }
+
+
+@app.post("/mcp", tags=["MCP"])
+async def mcp_transport(
+    request: Request,
+    auth_context: AuthContext = Depends(get_auth_context),
+):
+    """Handle streamable HTTP MCP requests."""
+    try:
+        body = await request.json()
+    except Exception as exc:
+        logger.warning("Invalid JSON payload: %s", str(exc)[:80])
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON payload must be an object")
+
+    method = body.get("method")
+    request_id = body.get("id")
+
+    if method == "initialize":
+        session_id = sessions.create(auth_context.subject)
+        result = {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {
+                "tools": {
+                    "listChanged": False,
+                }
+            },
+            "serverInfo": _server_info(),
+        }
+        return _send_sse_message(request_id, result=result, session_id=session_id)
+
+    session_id = _get_session_for_request(request, auth_context)
+
+    if method == "notifications/initialized":
+        sessions.mark_initialized(session_id)
+        return Response(
+            status_code=status.HTTP_202_ACCEPTED,
+            headers={"Mcp-Session-Id": session_id},
+        )
+
+    if method == "ping":
+        return _send_sse_message(request_id, result={}, session_id=session_id)
+
+    if method == "tools/list":
+        return _send_sse_message(
+            request_id,
+            result={"tools": get_tools()},
+            session_id=session_id,
+        )
+
+    if method == "tools/call":
+        params = body.get("params") or {}
+        tool_name = params.get("name")
+        arguments = params.get("arguments") or {}
+
+        try:
+            result = _run_tool(tool_name, arguments, auth_context)
+            return _send_sse_message(request_id, result=result, session_id=session_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Tool call failed for %s", tool_name)
+            return _send_sse_message(
+                request_id,
+                result={
+                    "content": [{"type": "text", "text": str(exc)}],
+                    "isError": True,
+                },
+                session_id=session_id,
+            )
+
+    return _send_sse_message(
+        request_id,
+        error={"code": -32601, "message": f"Method not found: {method}"},
+        session_id=session_id,
+    )
+
+
+@app.delete("/mcp", tags=["MCP"])
+async def delete_mcp_session(
+    request: Request,
+    auth_context: AuthContext = Depends(get_auth_context),
+):
+    """Allow MCP clients to close a session explicitly."""
+    session_id = _get_session_for_request(request, auth_context)
+    sessions.delete(session_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @app.exception_handler(HTTPException)
@@ -395,9 +614,10 @@ async def root():
     """API root endpoint."""
     return {
         "service": "ELN MCP Server",
-        "version": "1.1.0",
+        "version": SERVER_VERSION,
         "endpoints": {
             "health": "/health",
+            "mcp_transport": "/mcp",
             "mcp_health": "/mcp/health",
             "mcp_info": "/mcp/info",
             "mcp_tools": "/mcp/tools",

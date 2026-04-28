@@ -11,7 +11,7 @@ Then run this test in a new terminal:
 import json
 import os
 import sys
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import requests
 
@@ -38,6 +38,7 @@ class ELNMCPTestClient:
             or os.getenv("MCP_SERVER_TOKEN")
         )
         self.last_entry_id = os.getenv("ELN_TEST_ENTRY_ID")
+        self.mcp_session_id: Optional[str] = None
 
         if not self.token:
             print("WARNING: ELN_MCP_BEARER_TOKEN is not set.")
@@ -64,11 +65,39 @@ class ELNMCPTestClient:
             print(title)
             print("-" * 70)
         print(f"Status Code: {response.status_code}")
+        if response.headers.get("Mcp-Session-Id"):
+            print(f"Mcp-Session-Id: {response.headers['Mcp-Session-Id']}")
 
         try:
             print(json.dumps(response.json(), indent=2))
         except Exception:
             print(response.text)
+
+    @staticmethod
+    def _parse_sse_payload(response: requests.Response) -> Dict[str, Any]:
+        """Extract the JSON payload from a one-message SSE response."""
+        data_lines = []
+        for line in response.text.splitlines():
+            if line.startswith("data: "):
+                data_lines.append(line[6:])
+
+        if not data_lines:
+            raise ValueError("SSE response did not contain a data payload")
+
+        return json.loads("\n".join(data_lines))
+
+    def _mcp_post(self, payload: Dict[str, Any], *, include_session: bool = True) -> requests.Response:
+        """Send a JSON-RPC request to the MCP transport."""
+        headers: Dict[str, str] = {}
+        if include_session and self.mcp_session_id:
+            headers["Mcp-Session-Id"] = self.mcp_session_id
+
+        return self.session.post(
+            f"{self.base_url}/mcp",
+            json=payload,
+            headers=headers,
+            timeout=20,
+        )
 
     def test_health(self) -> bool:
         """Test the public health endpoint."""
@@ -163,10 +192,10 @@ class ELNMCPTestClient:
             print(f"FAIL: {exc}")
             return False
 
-    def test_list_tools(self) -> bool:
-        """Test the authenticated tool listing endpoint."""
+    def test_initialize(self) -> bool:
+        """Test MCP initialize and store the returned session ID."""
         print("\n" + "=" * 70)
-        print("Test 5: List Tools")
+        print("Test 5: MCP Initialize")
         print("=" * 70)
 
         if not self.token:
@@ -174,68 +203,173 @@ class ELNMCPTestClient:
             return True
 
         try:
-            response = self.session.get(f"{self.base_url}/mcp/tools", timeout=5)
+            payload = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "eln-mcp-smoke-test",
+                        "version": "1.0",
+                    },
+                },
+            }
+
+            response = self._mcp_post(payload, include_session=False)
             self._print_response(response)
 
             if response.status_code != 200:
-                print("FAIL: could not list tools")
+                print(f"FAIL: expected 200, got {response.status_code}")
                 return False
 
-            data = response.json()
-            tools = data.get("tools", [])
-            print(f"PASS: found {len(tools)} tools")
-            for tool in tools:
-                print(f"  - {tool['name']}: {tool['description']}")
+            self.mcp_session_id = response.headers.get("Mcp-Session-Id")
+            if not self.mcp_session_id:
+                print("FAIL: initialize response did not include Mcp-Session-Id")
+                return False
+
+            message = self._parse_sse_payload(response)
+            protocol_version = message.get("result", {}).get("protocolVersion")
+            if protocol_version != "2025-03-26":
+                print(f"FAIL: unexpected protocol version {protocol_version!r}")
+                return False
+
+            print("PASS: initialize returned a valid MCP session")
             return True
         except Exception as exc:
             print(f"FAIL: {exc}")
             return False
 
-    def test_search_entries(self, query: str = "test") -> bool:
-        """Test the search endpoint."""
+    def test_initialized_notification(self) -> bool:
+        """Test the MCP initialized notification."""
         print("\n" + "=" * 70)
-        print(f"Test 6: Search Entries ({query!r})")
+        print("Test 6: MCP Initialized Notification")
         print("=" * 70)
 
-        if not self.token:
-            print("SKIP: no ELN_MCP_BEARER_TOKEN available")
+        if not self.token or not self.mcp_session_id:
+            print("SKIP: no initialized MCP session available")
             return True
 
         try:
-            payload = {"query": query, "limit": 10}
-            print(json.dumps(payload, indent=2))
+            payload = {
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+                "params": {},
+            }
 
-            response = self.session.post(
-                f"{self.base_url}/mcp/search_entries",
-                json=payload,
-                timeout=15,
-            )
+            response = self._mcp_post(payload)
+            self._print_response(response)
+
+            if response.status_code == 202:
+                print("PASS: initialized notification accepted")
+                return True
+
+            print(f"FAIL: expected 202, got {response.status_code}")
+            return False
+        except Exception as exc:
+            print(f"FAIL: {exc}")
+            return False
+
+    def test_tools_list(self) -> bool:
+        """Test the MCP tools/list flow."""
+        print("\n" + "=" * 70)
+        print("Test 7: MCP tools/list")
+        print("=" * 70)
+
+        if not self.token or not self.mcp_session_id:
+            print("SKIP: no initialized MCP session available")
+            return True
+
+        try:
+            payload = {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {},
+            }
+
+            response = self._mcp_post(payload)
             self._print_response(response)
 
             if response.status_code != 200:
-                print(f"FAIL: HTTP {response.status_code}")
+                print(f"FAIL: expected 200, got {response.status_code}")
                 return False
 
-            data = response.json()
-            entries = data.get("data", {}).get("entries", [])
+            message = self._parse_sse_payload(response)
+            tools = message.get("result", {}).get("tools", [])
+            print(f"Found {len(tools)} MCP tools")
+            for tool in tools:
+                print(f"  - {tool['name']}: {tool['description']}")
+
+            if len(tools) >= 2:
+                print("PASS: tools/list returned tool definitions")
+                return True
+
+            print("FAIL: expected at least 2 tools")
+            return False
+        except Exception as exc:
+            print(f"FAIL: {exc}")
+            return False
+
+    def test_search_entries(self, query: str = "test") -> bool:
+        """Test search_entries through tools/call."""
+        print("\n" + "=" * 70)
+        print(f"Test 8: MCP tools/call search_entries ({query!r})")
+        print("=" * 70)
+
+        if not self.token or not self.mcp_session_id:
+            print("SKIP: no initialized MCP session available")
+            return True
+
+        try:
+            payload = {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_entries",
+                    "arguments": {
+                        "query": query,
+                        "limit": 10,
+                    },
+                },
+            }
+
+            response = self._mcp_post(payload)
+            self._print_response(response)
+
+            if response.status_code != 200:
+                print(f"FAIL: expected 200, got {response.status_code}")
+                return False
+
+            message = self._parse_sse_payload(response)
+            result = message.get("result", {})
+            if result.get("isError"):
+                print("FAIL: MCP reported a tool error")
+                return False
+
+            structured = result.get("structuredContent", {})
+            entries = structured.get("entries", [])
             if entries:
                 self.last_entry_id = entries[0].get("id")
                 print(f"Discovered entry ID for follow-up test: {self.last_entry_id}")
-            print("PASS: search executed successfully")
+
+            print("PASS: search_entries executed successfully through MCP")
             return True
         except Exception as exc:
             print(f"FAIL: {exc}")
             return False
 
     def test_get_entry(self, entry_id: str = None) -> bool:
-        """Test the get entry endpoint."""
+        """Test get_entry through tools/call."""
         entry_id = entry_id or self.last_entry_id
         print("\n" + "=" * 70)
-        print(f"Test 7: Get Entry ({entry_id!r})")
+        print(f"Test 9: MCP tools/call get_entry ({entry_id!r})")
         print("=" * 70)
 
-        if not self.token:
-            print("SKIP: no ELN_MCP_BEARER_TOKEN available")
+        if not self.token or not self.mcp_session_id:
+            print("SKIP: no initialized MCP session available")
             return True
 
         if not entry_id:
@@ -243,26 +377,38 @@ class ELNMCPTestClient:
             return True
 
         try:
-            payload = {"entry_id": entry_id}
-            print(json.dumps(payload, indent=2))
+            payload = {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_entry",
+                    "arguments": {
+                        "entry_id": entry_id,
+                    },
+                },
+            }
 
-            response = self.session.post(
-                f"{self.base_url}/mcp/get_entry",
-                json=payload,
-                timeout=15,
-            )
+            response = self._mcp_post(payload)
             self._print_response(response)
 
-            if response.status_code == 200:
-                print("PASS: entry retrieved successfully")
-                return True
+            if response.status_code != 200:
+                print(f"FAIL: expected 200, got {response.status_code}")
+                return False
 
-            if response.status_code == 404:
-                print("PASS: entry was not found, but the endpoint behaved correctly")
-                return True
+            message = self._parse_sse_payload(response)
+            result = message.get("result", {})
+            if result.get("isError"):
+                text_items = result.get("content", [])
+                error_text = text_items[0].get("text") if text_items else "unknown error"
+                if "not found" in error_text.lower():
+                    print("PASS: entry was not found, but the MCP tool behaved correctly")
+                    return True
+                print(f"FAIL: MCP reported a tool error: {error_text}")
+                return False
 
-            print(f"FAIL: HTTP {response.status_code}")
-            return False
+            print("PASS: get_entry executed successfully through MCP")
+            return True
         except Exception as exc:
             print(f"FAIL: {exc}")
             return False
@@ -280,9 +426,11 @@ class ELNMCPTestClient:
             "Missing Token": self.test_missing_token(),
             "MCP Info": self.test_mcp_info(),
             "MCP Health": self.test_mcp_health(),
-            "List Tools": self.test_list_tools(),
-            "Search Entries": self.test_search_entries(),
-            "Get Entry": self.test_get_entry(),
+            "MCP Initialize": self.test_initialize(),
+            "Initialized Notification": self.test_initialized_notification(),
+            "tools/list": self.test_tools_list(),
+            "tools/call search_entries": self.test_search_entries(),
+            "tools/call get_entry": self.test_get_entry(),
         }
 
         print("\n" + "=" * 70)

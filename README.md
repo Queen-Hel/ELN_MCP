@@ -91,11 +91,29 @@ See [config/config.toml](config/config.toml).
 ## Notes
 
 - Public routes: `/`, `/health`
-- Authenticated routes: `/mcp/info`, `/mcp/tools`, `/mcp/health`, `/mcp/search_entries`, `/mcp/get_entry`
+- MCP transport route: `POST /mcp`
+- Authenticated helper routes: `/mcp`, `/mcp/info`, `/mcp/tools`, `/mcp/health`
+- Legacy authenticated helper routes retained for compatibility: `/mcp/search_entries`, `/mcp/get_entry`
 - The server remains strictly read-only.
 - `/mcp/info` now requires authentication.
 - The supported local start command is `python -m server.main`.
 - The recommended deployment command for ASGI servers is `uvicorn server.main:app`.
+
+## MCP Transport
+
+The server now behaves as a real streamable HTTP MCP endpoint.
+
+Typical flow:
+
+1. `POST /mcp` with JSON-RPC `initialize`
+2. Read `Mcp-Session-Id` from the response headers
+3. `POST /mcp` with `notifications/initialized`
+4. `POST /mcp` with `tools/list` or `tools/call`
+
+The ELN tools remain:
+
+- `search_entries`
+- `get_entry`
 
 ## Documentation
 
